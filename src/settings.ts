@@ -22,14 +22,20 @@ export interface PanelSettings {
   maxPixelRatio: number;
 }
 
+/**
+ * 默认值按「够现场排查、又不吃内存」来定：
+ * 一条日志入库时最多留 4000 字符，300 条的上限把最坏情况压在 2MB 出头；
+ * 网络记录带请求/响应正文，50 条已经是几百 KB 的量级。
+ * 需要翻更早的历史时，在面板的「容量」里往上调。
+ */
 export const DEFAULT_SETTINGS: PanelSettings = {
   collapsedLines: 4,
   fontSize: 12,
   showTime: true,
   followTail: true,
-  maxLogs: 1000,
-  displayLimit: 300,
-  maxNetRecords: 100,
+  maxLogs: 300,
+  displayLimit: 100,
+  maxNetRecords: 50,
   maxPixelRatio: 2,
 };
 

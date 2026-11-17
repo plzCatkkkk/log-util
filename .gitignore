@@ -5,6 +5,7 @@ node_modules/
 *.tsbuildinfo
 .tmp/
 *.log
+dist/
 
 # 编辑器与系统文件
 .vscode/
@@ -12,7 +13,7 @@ node_modules/
 .DS_Store
 Thumbs.db
 desktop.ini
-
+s
 # 本地环境变量
 .env
 .env.local

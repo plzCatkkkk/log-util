@@ -1,104 +1,28 @@
 /**
  * 对外入口（UMD）。
  *
- * 脚本一加载就会自动开始工作，不需要手动调用 init：
- *   1. 立即拦截 console / my.request，把最早的日志全部缓存下来；
+ * 插进来就完事，没有任何需要调用的 API，也不提供卸载：
+ *   1. 脚本一加载立即接管 console / my.request / 游戏日志总线，把最早的日志全部缓存下来；
  *   2. 等宿主（如 Cocos 的 web-adapter）建好自己的上屏 canvas 之后，再创建离屏画布
  *      挂出可拖拽悬浮按钮，避免抢占“第一个 canvas 即上屏画布”的名额。
  *
- * 想手动控制：
- *   LogPanel.init({ maxLogs: 1000, displayLimit: 300 });  // 可重复调用，用于补充配置
- *   LogPanel.setMaxLogs(500)                         // 运行时改内存条数上限
- *   LogPanel.setDisplayLimit(300)                    // 运行时改渲染条数
- *   LogPanel.addIgnoreKeywords(['xxx'])              // 追加排除词（命中不入库、不占上限）
- *   LogPanel.setIncludeKeywords(['yyy'])             // 只显示含 yyy 的日志（含已存历史）
- *   LogPanel.show() / hide() / toggle() / clear() / destroy()
- * 想关掉自动初始化，请在加载本文件之前设置：
- *   globalThis.__LOG_PANEL_AUTO_INIT__ = false
+ * 所有可调项都在面板标题栏的「设置」里，且会写进本地存储；全局只保留一个实例，
+ * 同一份脚本被加载两次时第二份直接静默退出，不会把 console 包两遍。
  */
-import { bindResize, bindTouch, createOverlayCanvas, detachOverlayCanvas, getMyApi, getScreenSize, readStorage, resizeCanvas, writeStorage } from './env';
+import { bindResize, bindTouch, createOverlayCanvas, getMyApi, getScreenSize, readStorage, resizeCanvas, writeStorage } from './env';
 import { LogStore, interceptConsole } from './console';
 import type { ConsolePatch } from './console';
 import { LogPanelView } from './ui';
 import { createPresenter } from './presenter';
 import type { Presenter } from './presenter';
 import { interceptNetwork, NetStore } from './network';
-import type { NetRecord, NetworkPatch } from './network';
-import { DEFAULT_SETTINGS, loadSettings, saveSettings } from './settings';
+import { interceptErrors, subscribeLogBus } from './hooks';
+import { DEFAULT_SETTINGS, loadSettings } from './settings';
 import type { PanelSettings } from './settings';
 
-export interface LogPanelOptions {
-  /** 内存里最多保留多少条日志，超出丢弃最旧的，默认 1000 */
-  maxLogs?: number;
-  /**
-   * 面板最多往回显示多少条，默认 300。
-   * 只限制渲染，不影响内存里保留的历史；配合 includeKeywords 能翻到更早的日志。
-   */
-  displayLimit?: number;
-  /** 最多保留多少条网络记录，默认 100 */
-  maxNetRecords?: number;
-  /** 承载面板的 canvas（宿主只允许一个 canvas 上屏时，可传入自己可用的 canvas） */
-  canvas?: any;
-  /** 是否拦截 console.log/info/warn/error/debug，默认 true */
-  intercept?: boolean;
-  /** 是否拦截 my.request 并记录 method/url/耗时/响应，默认 true */
-  interceptNetwork?: boolean;
-  /** 悬浮按钮半径，默认 22 */
-  buttonRadius?: number;
-  /** 悬浮按钮初始位置（屏幕坐标，原点左上角） */
-  buttonPosition?: { x?: number; y?: number };
-  /** 面板打开后再挂载界面（默认 false，会自动打开） */
-  open?: boolean;
-  /**
-   * 面板画布的像素比上限，默认 2。
-   * 画布是按 dpr 放的，3 倍屏上一帧就要上传约 10MB 纹理；
-   * 封到 2 能省掉一半左右的绘制与上传开销，文字略微不如原生锐利。
-   * 传 0 表示不限制（按设备原生 dpr 绘制）。
-   */
-  maxPixelRatio?: number;
-  /**
-   * 追加排除词：命中的日志整条丢弃，不格式化、不入库、也不占 maxLogs 的名额，
-   * 控制台照常输出。内置已排除 window.dispatchEvent / getStorageInfoSync。
-   * 面板里的增删会写进本地存储，重启后自动恢复。
-   */
-  ignoreKeywords?: string[];
-  /**
-   * 筛选词：非空时只显示命中的日志。作用在展示层，内存里的历史不会被丢掉，
-   * 加一个词就能把之前存下的老日志筛出来。
-   */
-  includeKeywords?: string[];
-}
-
 export interface LogPanelApi {
-  /** 产物版本号，构建时从 package.json 注入 */
+  /** 产物版本号，构建时从 package.json 注入，真机上用它确认跑的是哪一次构建 */
   readonly version: string;
-  init(options?: LogPanelOptions): LogPanelApi;
-  show(): void;
-  hide(): void;
-  toggle(): void;
-  clear(): void;
-  isOpen(): boolean;
-  /** 取当前网络记录快照（只读，供业务侧上报 / 排查） */
-  net(): NetRecord[];
-  /** 运行时调整日志条数上限，超出部分立即丢弃最旧的 */
-  setMaxLogs(maxLogs: number): void;
-  /** 运行时调整显示条数（只影响渲染，内存里的历史不变） */
-  setDisplayLimit(limit: number): void;
-  /** 运行时调整网络记录条数上限 */
-  setMaxNetRecords(maxRecords: number): void;
-  /** 追加排除词（被排除的日志不占条数上限）；改动会写进本地存储，下次启动继续生效 */
-  addIgnoreKeywords(words: string[]): void;
-  /** 整体替换排除词，传空数组表示不再排除（内置的也会被清掉）；同样持久化 */
-  setIgnoreKeywords(words: string[]): void;
-  /** 当前生效的排除词（含本地存下来的） */
-  ignoreKeywords(): string[];
-  /** 追加筛选词：配置后只显示命中的日志（能筛到已存的历史） */
-  addIncludeKeywords(words: string[]): void;
-  /** 整体替换筛选词，传空数组表示不筛选 */
-  setIncludeKeywords(words: string[]): void;
-  /** 当前生效的筛选词 */
-  includeKeywords(): string[];
-  destroy(): void;
 }
 
 /** 等待宿主上屏 canvas 的最长时间：超过就认为没有引擎占位，自己直接建 canvas */
@@ -137,32 +61,17 @@ let netStore: NetStore | null = null;
 let view: LogPanelView | null = null;
 let presenter: Presenter | null = null;
 let consolePatch: ConsolePatch | null = null;
-let networkPatch: NetworkPatch | null = null;
-let unbindTouch: (() => void) | null = null;
-let unbindResize: (() => void) | null = null;
-let offStoreChange: (() => void) | null = null;
-let offNetChange: (() => void) | null = null;
 
 let started = false;
 let attachTimer: any = null;
-let pendingOptions: LogPanelOptions = {};
-/** 当前生效的设置：本地存过就整体以本地为准，否则用 init 选项覆盖默认值 */
+/** 当前生效的设置：本地存过就整体以本地为准，否则用内置默认值 */
 let settings: PanelSettings = { ...DEFAULT_SETTINGS };
 /** 面板画布，像素比改动后要按新尺寸重建 */
 let panelCanvas: any = null;
-/** 画布是不是自己建的：自己建的才需要在 destroy 时从 DOM 摘掉，宿主传进来的不能动 */
-let ownsCanvas = false;
 
-/** 首次启动时的设置来源：本地记录优先，没有记录才用 init 里的容量/像素比配置 */
-function resolveSettings(opts: LogPanelOptions): PanelSettings {
-  const saved = loadSettings();
-  if (saved) return saved;
-  const base: PanelSettings = { ...DEFAULT_SETTINGS };
-  if (opts.maxLogs && opts.maxLogs > 0) base.maxLogs = Math.floor(opts.maxLogs);
-  if (opts.displayLimit && opts.displayLimit > 0) base.displayLimit = Math.floor(opts.displayLimit);
-  if (opts.maxNetRecords && opts.maxNetRecords > 0) base.maxNetRecords = Math.floor(opts.maxNetRecords);
-  if (opts.maxPixelRatio !== undefined && opts.maxPixelRatio >= 0) base.maxPixelRatio = opts.maxPixelRatio;
-  return base;
+/** 首次启动时的设置来源：本地记录优先，没有记录才用内置默认值 */
+function resolveSettings(): PanelSettings {
+  return loadSettings() || { ...DEFAULT_SETTINGS };
 }
 
 /**
@@ -184,24 +93,6 @@ function applySettings(next: PanelSettings): void {
   }
 }
 
-/** 运行时通过 API 改容量类设置：落盘 + 落到仓库，面板设置弹窗里的取值也跟着变 */
-function updateSettings(patch: Partial<PanelSettings>): void {
-  const next: PanelSettings = { ...settings, ...patch };
-  saveSettings(next);
-  if (view) view.syncSettings(next);
-  else applySettings(next);
-}
-
-function mergeOptions(target: LogPanelOptions, source: LogPanelOptions): LogPanelOptions {
-  const merged: LogPanelOptions = { ...target };
-  const keys = Object.keys(source) as Array<keyof LogPanelOptions>;
-  for (let i = 0; i < keys.length; i++) {
-    const key = keys[i];
-    if (source[key] !== undefined) (merged as any)[key] = source[key];
-  }
-  return merged;
-}
-
 /** 宿主已经建好的上屏 canvas（Cocos 的 web-adapter 会挂在 window/GameGlobal 上） */
 function hostCanvas(): any {
   const g: any = globalThis as any;
@@ -216,28 +107,24 @@ function startIntercept(): void {
   if (started) return;
   started = true;
 
-  const opts = pendingOptions;
-  settings = resolveSettings(opts);
+  settings = resolveSettings();
   const logs = new LogStore(settings.maxLogs);
   logs.displayLimit = settings.displayLimit;
   const net = new NetStore(settings.maxNetRecords);
-  // 本地存的排除词优先恢复，这样引擎启动阶段最早的日志就能被过滤掉；
-  // 代码里配置的排除词每次都重新叠加，不会被本地记录冲掉
+  // 本地存的排除词优先恢复，这样引擎启动阶段最早的日志就能被过滤掉
   const savedKeywords = loadIgnoreKeywords();
   if (savedKeywords) logs.setIgnoreKeywords(savedKeywords);
-  if (opts.ignoreKeywords && opts.ignoreKeywords.length) logs.addIgnoreKeywords(opts.ignoreKeywords);
-  // 之后面板里的增删（含 init 补的配置）都写回本地，重启仍然生效
+  // 之后面板里的增删都写回本地，重启仍然生效
   logs.onIgnoreKeywordsChange = saveIgnoreKeywords;
-  if (opts.includeKeywords && opts.includeKeywords.length) logs.addIncludeKeywords(opts.includeKeywords);
   store = logs;
   netStore = net;
 
-  if (opts.intercept !== false) {
-    consolePatch = interceptConsole(logs);
-  }
-  if (opts.interceptNetwork !== false) {
-    networkPatch = interceptNetwork(logs, net);
-  }
+  consolePatch = interceptConsole(logs);
+  interceptNetwork(logs, net);
+  // 报错不经过 console，单独监听
+  interceptErrors(logs);
+  // 游戏自带日志总线：订阅它的文本副本，跟 console / 网络都不抢
+  subscribeLogBus(logs, { dedupe: () => !!consolePatch });
 }
 
 function clearAttachTimer(): void {
@@ -255,15 +142,13 @@ function attachView(): void {
 
   const logs = store;
   const net = netStore;
-  const opts = pendingOptions;
 
-  const canvas = opts.canvas || createOverlayCanvas();
+  const canvas = createOverlayCanvas();
   if (!canvas) {
     logs.push('error', '[log-panel] 创建 canvas 失败，无法显示日志面板');
     return;
   }
   panelCanvas = canvas;
-  ownsCanvas = !opts.canvas;
 
   const size = getScreenSize(settings.maxPixelRatio);
   resizeCanvas(canvas, size);
@@ -274,33 +159,48 @@ function attachView(): void {
 
   const panelView = new LogPanelView(logs, net, canvas, size, {
     version: VERSION,
-    buttonRadius: opts.buttonRadius,
-    buttonPosition: opts.buttonPosition,
     onFrame: screen ? () => screen.present(canvas) : undefined,
-    onOpenChange: screen ? (open) => screen.setBlocking(open) : undefined,
+    onOpenChange: screen ? (open) => {
+      screen.setBlocking(open);
+      // 打开面板时补打尺寸诊断：初始化那几条早被游戏日志挤出列表了
+      if (open && screen.refreshMeasure) screen.refreshMeasure();
+    } : undefined,
     settings,
     onSettingsChange: applySettings,
   });
   view = panelView;
 
   if (!panelView.ready) {
-    logs.push('error', '[log-panel] canvas 取不到 2d 上下文（可能已被游戏引擎作为 WebGL 使用），请通过 init({ canvas }) 传入独立 canvas');
+    logs.push('error', '[log-panel] canvas 取不到 2d 上下文（可能已被游戏引擎作为 WebGL 使用），面板无法绘制');
     return;
   }
 
   if (screen) screen.onReady = () => panelView.invalidate();
+  if (screen) screen.onMeasure = (text) => {
+    const lines = text.split('\n');
+    // 列表按行宽截断，所以诊断是一条一句的短句，没装 console 拦截时直接逐条入面板
+    if (!consolePatch) lines.forEach((line) => logs.push('log', line));
+    // 顺手 echo 一遍原生 console，真机日志里也能看到。
+    // 逐行 echo 而不是拼成一行：装了 console 拦截时这些行会被自己的包装各记一条，
+    // 拼成一行的话面板里就变成用 | 连起来的长文本，分行诊断白拆了
+    try {
+      const raw = (globalThis as any).console;
+      if (raw && typeof raw.log === 'function') lines.forEach((line) => raw.log(line));
+    } catch (e) {
+      // 宿主 console 不可用就算了
+    }
+  };
 
-  offStoreChange = logs.onChange(() => panelView.onStoreChange());
-  offNetChange = net.onChange(() => panelView.onNetChange());
-  unbindTouch = bindTouch(canvas, (x, y, phase) => panelView.handleTouch(x, y, phase));
-  unbindResize = bindResize(() => {
+  logs.onChange(() => panelView.onStoreChange());
+  net.onChange(() => panelView.onNetChange());
+  bindTouch(canvas, (x, y, phase) => panelView.handleTouch(x, y, phase));
+  bindResize(() => {
     const next = getScreenSize(settings.maxPixelRatio);
     if (screen) screen.resize(canvas, next);
     panelView.resize(next);
   });
 
   panelView.render();
-  if (opts.open) panelView.show();
 }
 
 /**
@@ -311,10 +211,6 @@ function attachView(): void {
  */
 function scheduleAttach(): void {
   if (attachTimer !== null || view) return;
-  if (pendingOptions.canvas) {
-    attachView();
-    return;
-  }
 
   const my = getMyApi();
   if (!my || typeof my.createCanvas !== 'function') {
@@ -356,152 +252,20 @@ function scheduleAttach(): void {
   if (attachTimer === null) attachView();
 }
 
-function init(options?: LogPanelOptions): LogPanelApi {
-  const opts = options || {};
-  pendingOptions = mergeOptions(pendingOptions, opts);
-
-  if (!started) {
-    startIntercept();
-  } else if (store) {
-    // 已经自动初始化过，这里只补充配置
-    const next = { ...settings };
-    let capacityChanged = false;
-    if (opts.maxLogs && opts.maxLogs > 0 && Math.floor(opts.maxLogs) !== next.maxLogs) {
-      next.maxLogs = Math.floor(opts.maxLogs);
-      capacityChanged = true;
-    }
-    if (opts.displayLimit && opts.displayLimit > 0 && Math.floor(opts.displayLimit) !== next.displayLimit) {
-      next.displayLimit = Math.floor(opts.displayLimit);
-      capacityChanged = true;
-    }
-    if (opts.maxNetRecords && opts.maxNetRecords > 0 && Math.floor(opts.maxNetRecords) !== next.maxNetRecords) {
-      next.maxNetRecords = Math.floor(opts.maxNetRecords);
-      capacityChanged = true;
-    }
-    if (opts.maxPixelRatio !== undefined && opts.maxPixelRatio >= 0 && opts.maxPixelRatio !== next.maxPixelRatio) {
-      next.maxPixelRatio = opts.maxPixelRatio;
-      capacityChanged = true;
-    }
-    if (capacityChanged) {
-      // 跟面板里改设置一样落盘，避免下次启动又回到旧值
-      saveSettings(next);
-      applySettings(next);
-    }
-    if (opts.ignoreKeywords && opts.ignoreKeywords.length) store.addIgnoreKeywords(opts.ignoreKeywords);
-    if (opts.includeKeywords && opts.includeKeywords.length) store.addIncludeKeywords(opts.includeKeywords);
-  }
-
-  if (view) {
-    if (opts.open) view.show();
-    return api;
-  }
-
-  // 显式给了 canvas 就不用等宿主
-  if (opts.canvas) attachView();
-  else scheduleAttach();
-
-  return api;
-}
-
-function destroy(): void {
-  clearAttachTimer();
-  if (offStoreChange) {
-    offStoreChange();
-    offStoreChange = null;
-  }
-  if (offNetChange) {
-    offNetChange();
-    offNetChange = null;
-  }
-  if (unbindTouch) {
-    unbindTouch();
-    unbindTouch = null;
-  }
-  if (unbindResize) {
-    unbindResize();
-    unbindResize = null;
-  }
-  if (consolePatch) {
-    consolePatch.restore();
-    consolePatch = null;
-  }
-  if (networkPatch) {
-    networkPatch.restore();
-    networkPatch = null;
-  }
-  if (presenter) {
-    presenter.destroy();
-    presenter = null;
-  }
-  if (view) {
-    view.destroy();
-    view = null;
-  }
-  // 自己建的叠加画布要从 DOM 上摘掉，否则重复初始化会越叠越多
-  if (ownsCanvas) detachOverlayCanvas(panelCanvas);
-  panelCanvas = null;
-  ownsCanvas = false;
-  store = null;
-  netStore = null;
-  started = false;
+/**
+ * 启动：立即开始拦截，再择机把按钮挂出去。
+ * 没有参数也没有开关，脚本加载时由文件底部无条件调用一次。
+ */
+function boot(): void {
+  startIntercept();
+  scheduleAttach();
 }
 
 const api: LogPanelApi = {
   version: VERSION,
-  init,
-  show() {
-    if (view) view.show();
-  },
-  hide() {
-    if (view) view.hide();
-  },
-  toggle() {
-    if (view) view.toggle();
-  },
-  clear() {
-    if (store) store.clear();
-    if (netStore) netStore.clear();
-  },
-  isOpen() {
-    return !!view && view.isOpen();
-  },
-  net() {
-    return netStore ? netStore.list().slice() : [];
-  },
-  setMaxLogs(maxLogs: number) {
-    if (!(maxLogs > 0)) return;
-    updateSettings({ maxLogs: Math.floor(maxLogs) });
-  },
-  setDisplayLimit(limit: number) {
-    if (!(limit > 0)) return;
-    updateSettings({ displayLimit: Math.floor(limit) });
-  },
-  setMaxNetRecords(maxRecords: number) {
-    if (!(maxRecords > 0)) return;
-    updateSettings({ maxNetRecords: Math.floor(maxRecords) });
-  },
-  addIgnoreKeywords(words: string[]) {
-    if (store) store.addIgnoreKeywords(words || []);
-  },
-  setIgnoreKeywords(words: string[]) {
-    if (store) store.setIgnoreKeywords(words || []);
-  },
-  ignoreKeywords() {
-    return store ? store.ignoreKeywords() : [];
-  },
-  addIncludeKeywords(words: string[]) {
-    if (store) store.addIncludeKeywords(words || []);
-  },
-  setIncludeKeywords(words: string[]) {
-    if (store) store.setIncludeKeywords(words || []);
-  },
-  includeKeywords() {
-    return store ? store.includeKeywords() : [];
-  },
-  destroy,
 };
 
-// 无论宿主用 require 还是直接加载，都保证能通过 globalThis.LogPanel 访问
+// 无论宿主用 require 还是直接加载，都保证能通过 globalThis.LogPanel 查到版本
 const globalScope: any = typeof globalThis !== 'undefined' ? globalThis : undefined;
 // 同一份脚本可能被加载两次（game.js 里手动 require + 引擎插件列表各加载一次），
 // 这时直接复用第一份实例，避免 console 被重复包装导致日志翻倍
@@ -512,12 +276,12 @@ if (globalScope && !existing) {
   globalScope.LogPanel = api;
 }
 
-// 默认自动初始化：加载即开始拦截，UI 等宿主就绪后再挂载
-if (!existing && globalScope && globalScope.__LOG_PANEL_AUTO_INIT__ !== false) {
+// 加载即启动，没有开关也没有二次调用；重复加载时第二份直接退出
+if (!existing && globalScope) {
   try {
-    init();
+    boot();
   } catch (e) {
-    // 自动初始化失败不能影响游戏启动
+    // 启动失败不能影响游戏本身
   }
 }
 

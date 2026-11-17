@@ -335,15 +335,54 @@ function pickStatus(res: any): number {
   return typeof status === 'number' && isFinite(status) ? status : 0;
 }
 
-/** 拦截 my.request，返回 restore；环境不支持时返回空实现 */
+/** 补丁被外部顶掉后最多重挂多少次：防止有库反复包一层，把调用链越拉越长 */
+const MAX_REPATCH = 20;
+/** 检查补丁是否还在的间隔。只比一个函数引用，开销可以忽略 */
+const REPATCH_INTERVAL = 1000;
+
+/**
+ * 拦截 my.request（以及旧版的 my.httpRequest），返回 restore；环境不支持时返回空实现。
+ */
 export function interceptNetwork(store: LogStore, net: NetStore): NetworkPatch {
   const g: any = globalThis as any;
   const my = g && g.my;
-  if (!my || typeof my.request !== 'function') return { restore() {} };
+  if (!my) return { restore() {} };
 
-  const original = my.request;
+  const restores: Array<() => void> = [];
+  // my.request 是新版，my.httpRequest 是旧版，仍有一部分 SDK 在用
+  const names = ['request', 'httpRequest'];
+  for (let i = 0; i < names.length; i++) {
+    const restore = patchApi(my, names[i], store, net);
+    if (restore) restores.push(restore);
+  }
+  if (!restores.length) return { restore() {} };
 
-  const patched = function patchedRequest(this: any, options: any) {
+  return {
+    restore() {
+      for (let i = 0; i < restores.length; i++) {
+        try {
+          restores[i]();
+        } catch (e) {
+          // ignore
+        }
+      }
+      restores.length = 0;
+    },
+  };
+}
+
+function patchApi(my: any, name: string, store: LogStore, net: NetStore): (() => void) | null {
+  const g: any = globalThis as any;
+  const original = my[name];
+  if (typeof original !== 'function') return null;
+
+  /** destroy 后即使我们那层还留在调用链里（有人在上面又包了一层，摘不掉），也不再记录 */
+  let active = true;
+
+  // below 是这一层下面的实现：首次拦截时是原生实现，
+  // 被别的库顶掉后重挂时就是那一层，保证谁都不丢
+  const makePatched = (below: any) => function patched(this: any, options: any) {
+    if (!active) return below.call(g.my, options);
     const opts = options && typeof options === 'object' ? options : {};
     const method = String(opts.method || 'GET').toUpperCase();
     const url = sanitizeUrl(typeof opts.url === 'string' ? opts.url : String(opts.url || ''));
@@ -354,7 +393,7 @@ export function interceptNetwork(store: LogStore, net: NetStore): NetworkPatch {
       id = net.start({
         method,
         url,
-        requestHeaders: formatHeaders(opts.headers),
+        requestHeaders: formatHeaders(opts.headers || opts.header),
         requestBody: formatBody(opts.data),
       });
     } catch (e) {
@@ -373,7 +412,8 @@ export function interceptNetwork(store: LogStore, net: NetStore): NetworkPatch {
         net.finish(id, {
           status: 'success',
           statusCode: status,
-          responseHeaders: formatHeaders(res && res.headers),
+          // 支付宝用 headers，微信系用 header，两边都认
+          responseHeaders: formatHeaders(res && (res.headers || res.header)),
           responseBody: formatBody(res && res.data),
         });
       } catch (e) {
@@ -405,7 +445,7 @@ export function interceptNetwork(store: LogStore, net: NetStore): NetworkPatch {
     };
 
     try {
-      return original.call(g.my, next);
+      return below.call(g.my, next);
     } catch (e) {
       // 同步抛错也要把记录收尾，否则会永远停在“进行中”
       try {
@@ -417,14 +457,39 @@ export function interceptNetwork(store: LogStore, net: NetStore): NetworkPatch {
     }
   };
 
-  if (!setProperty(my, 'request', patched)) {
-    store.push('error', '[log-panel] my.request 不可写，网络日志未启用');
-    return { restore() {} };
+  let current = makePatched(original);
+  let below = original;
+  if (!setProperty(my, name, current)) {
+    store.push('error', '[log-panel] my.' + name + ' 不可写，网络日志未启用');
+    return null;
   }
 
-  return {
-    restore() {
-      setProperty(my, 'request', original);
-    },
+  // 与 console 一样：有的 SDK 会接管这些 API 且不往下透传，
+  // 发现我们那层被顶掉就重新包到最外层，保证记录不丢
+  let repatches = 0;
+  let timer: any = null;
+  if (typeof g.setInterval === 'function') {
+    timer = g.setInterval(() => {
+      if (my[name] === current || repatches >= MAX_REPATCH) return;
+      repatches++;
+      const nextBelow = my[name];
+      const next = makePatched(nextBelow);
+      if (setProperty(my, name, next)) {
+        current = next;
+        below = nextBelow;
+      }
+    }, REPATCH_INTERVAL);
+    if (timer && typeof timer.unref === 'function') timer.unref();
+  }
+
+  return () => {
+    active = false;
+    if (timer !== null) {
+      if (typeof g.clearInterval === 'function') g.clearInterval(timer);
+      timer = null;
+    }
+    // 只有当前还是我们装的那一层才写回，并且写回它下面那一层而不是最初的原函数：
+    // 重挂过的话下面就是对方的补丁，直接写回原函数会把它一起清掉
+    if (my[name] === current) setProperty(my, name, below);
   };
 }

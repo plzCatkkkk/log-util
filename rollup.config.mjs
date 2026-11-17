@@ -4,18 +4,26 @@ import terser from '@rollup/plugin-terser';
 
 const pkg = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf-8'));
 
-/** 把源码里的 __LOG_PANEL_VERSION__ 替换成 package.json 的版本号 */
+/**
+ * 灰度观察用的构建标记。
+ * 拼在版本号后面，面板标题会显示 v1.0.0-beta.1，真机上一眼就能确认跑的是哪一次构建。
+ * 产物文件名仍然只用纯版本号，宿主的引用路径不用跟着改。
+ */
+const BUILD_TAG = 'beta.1';
+const displayVersion = BUILD_TAG ? `${pkg.version}-${BUILD_TAG}` : pkg.version;
+
+/** 把源码里的 __LOG_PANEL_VERSION__ 替换成带构建标记的版本号 */
 function injectVersion() {
   return {
     name: 'inject-version',
     transform(code) {
       if (code.indexOf('__LOG_PANEL_VERSION__') < 0) return null;
-      return { code: code.replace(/__LOG_PANEL_VERSION__/g, pkg.version), map: null };
+      return { code: code.replace(/__LOG_PANEL_VERSION__/g, displayVersion), map: null };
     },
   };
 }
 
-const banner = `/*! ${pkg.name} v${pkg.version} | 支付宝小游戏 console 日志面板 */`;
+const banner = `/*! ${pkg.name} v${displayVersion} | 支付宝小游戏 console 日志面板 */`;
 
 export default {
   input: 'src/index.ts',

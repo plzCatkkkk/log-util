@@ -510,6 +510,8 @@ export class LogStore {
   private keywords: string[] = DEFAULT_IGNORE_KEYWORDS.slice();
   /** 筛选词：非空时只显示命中的日志，作用在展示层，能翻到已存下的历史 */
   private includeWords: string[] = [];
+  /** 最近入库的内容与时间戳，给异步日志总线去重用 */
+  private recentPushes: Array<{ key: string; at: number }> = [];
 
   /** 内存里最多留多少条 */
   maxLogs: number;
@@ -630,10 +632,34 @@ export class LogStore {
     };
     if (runs && runs.length) entry.runs = runs;
     this.entries.push(entry);
+    this.remember(level, entry.text);
     this.counts[level] = (this.counts[level] || 0) + 1;
     this.trim();
     this.version++;
     this.emit();
+  }
+
+  /** 记一条去重指纹，只留最近 64 条，够覆盖总线一次异步批量了 */
+  private remember(level: LogLevel, text: string): void {
+    this.recentPushes.push({ key: level + '|' + text.slice(0, 200), at: Date.now() });
+    if (this.recentPushes.length > 64) this.recentPushes.shift();
+  }
+
+  /**
+   * 最近 windowMs 内是否已经记过同级别、同内容的日志。
+   *
+   * 给异步日志总线用：总线通常自己也接了一层 console，同一条日志既被我们的
+   * console 代理同步记一次，又会被总线异步推一次，面板里就会出现两条。
+   */
+  wasRecordedRecently(level: LogLevel, text: string, windowMs = 1500): boolean {
+    const now = Date.now();
+    const key = level + '|' + text.slice(0, 200);
+    for (let i = this.recentPushes.length - 1; i >= 0; i--) {
+      const item = this.recentPushes[i];
+      if (now - item.at > windowMs) break;
+      if (item.key === key) return true;
+    }
+    return false;
   }
 
   /** 超出上限就丢最旧的，同时维护按级别计数 */
@@ -650,6 +676,7 @@ export class LogStore {
   clear(): void {
     if (!this.entries.length) return;
     this.entries = [];
+    this.recentPushes.length = 0;
     this.counts = { log: 0, info: 0, warn: 0, error: 0 };
     this.version++;
     this.emit();
@@ -689,10 +716,24 @@ export interface ConsolePatch {
   restore(): void;
 }
 
-/** 拦截 console.log/info/warn/error/debug，转发给 store，同时保留原始输出 */
+/** 补丁被外部顶掉后最多重挂多少次：防止有库反复包一层，把调用链越拉越长 */
+const MAX_REPATCH = 20;
+/** 检查补丁是否还在的间隔。只比几个函数引用，开销可以忽略 */
+const REPATCH_INTERVAL = 1000;
+
+/**
+ * 拦截 console.log/info/warn/error/debug，转发给 store，同时保留原始输出。
+ *
+ * 游戏自己往往也有一套日志系统，会去包 console。谁后装谁在最外层：
+ * - 对方装在前面：我们记完再转给它，双方都正常
+ * - 对方装在后面、且会调用原函数：它包住我们，我们照样被调到
+ * - 对方装在后面、但完全不往下透传（只上报 / 静默）：我们就收不到了
+ * - 对方直接换掉 console 对象：老对象上的补丁再也收不到调用
+ * 后两种情况靠定时重挂自愈：发现我们那层被顶掉，就重新包到最外层，
+ * 变成「我们先记 → 再转给它」，两边都能拿到。
+ */
 export function interceptConsole(store: LogStore): ConsolePatch {
-  const target: any = typeof console !== 'undefined' ? console : null;
-  if (!target) return { restore() {} };
+  if (typeof console === 'undefined' || !console) return { restore() {} };
 
   const mapping: Array<{ method: string; level: LogLevel }> = [
     { method: 'log', level: 'log' },
@@ -702,39 +743,84 @@ export function interceptConsole(store: LogStore): ConsolePatch {
     { method: 'debug', level: 'log' },
   ];
 
-  const originals: Array<{ method: string; original: any }> = [];
+  /** 当前挂补丁的那个 console 对象，以及每个方法由我们装上的那一层 */
+  let target: any = console;
+  const layers: Record<string, { patched: any; below: any }> = {};
+  /** destroy 后即使我们那层还留在调用链里（有人在上面又包了一层，摘不掉），也不再记录 */
+  let active = true;
+  let repatches = 0;
+  let timer: any = null;
 
-  mapping.forEach((item) => {
-    const original = target[item.method];
-    originals.push({ method: item.method, original });
+  const install = (method: string, level: LogLevel): void => {
+    const host: any = typeof console !== 'undefined' ? console : null;
+    if (!host) return;
+    if (host !== target) {
+      // 整个 console 被换掉了：旧对象上的补丁再也收不到调用，改挂到新对象上
+      target = host;
+      const keys = Object.keys(layers);
+      for (let i = 0; i < keys.length; i++) delete layers[keys[i]];
+    }
 
-    target[item.method] = function patched(...args: any[]) {
-      // 命中排除词时连格式化都不做，直接透传给原函数；这条也不占条数上限
-      if (!store.shouldIgnore(args)) {
+    const current = target[method];
+    const layer = layers[method];
+    // 还是我们装的那一层，不用动
+    if (layer && current === layer.patched) return;
+    if (layer && repatches >= MAX_REPATCH) return;
+    if (layer) repatches++;
+
+    const below = current;
+    const patched = function patched(...args: any[]) {
+      // 命中排除词时连格式化都不做，直接透传给下层；这条也不占条数上限
+      if (active && !store.shouldIgnore(args)) {
         try {
           const formatted = formatConsoleArgs(args);
           // 只判排除词；筛选词在展示层生效，这样能翻到筛选之前已经存下的历史
           if (!store.isIgnoredText(formatted.text)) {
-            store.push(item.level, formatted.text, formatted.runs);
+            store.push(level, formatted.text, formatted.runs);
           }
         } catch (e) {
           // 格式化失败也要保证原始日志照常输出
         }
       }
-      if (typeof original === 'function') {
+      if (typeof below === 'function') {
         try {
-          original.apply(target, args);
+          below.apply(target, args);
         } catch (e) {
           // ignore
         }
       }
     };
-  });
+
+    layers[method] = { patched, below };
+    target[method] = patched;
+  };
+
+  mapping.forEach((item) => install(item.method, item.level));
+
+  const g: any = globalThis as any;
+  if (typeof g.setInterval === 'function') {
+    timer = g.setInterval(() => {
+      for (let i = 0; i < mapping.length; i++) install(mapping[i].method, mapping[i].level);
+    }, REPATCH_INTERVAL);
+    // Node 语义下定时器会阻止进程退出，浏览器 / 小游戏里返回的是数字，没有这个方法
+    if (timer && typeof timer.unref === 'function') timer.unref();
+  }
 
   return {
     restore() {
-      originals.forEach((item) => {
-        if (item.original !== undefined) target[item.method] = item.original;
+      active = false;
+      if (timer !== null) {
+        if (typeof g.clearInterval === 'function') g.clearInterval(timer);
+        timer = null;
+      }
+      mapping.forEach((item) => {
+        const layer = layers[item.method];
+        delete layers[item.method];
+        // 只有当前还是我们装的那一层才写回；被别人包在上面就留着，
+        // 否则 destroy 会把人家新装的补丁一起清掉
+        if (layer && target[item.method] === layer.patched) {
+          target[item.method] = layer.below;
+        }
       });
     },
   };

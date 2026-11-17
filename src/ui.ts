@@ -1,4 +1,4 @@
-﻿/**
+/**
  * 面板视图：全部用 Canvas 2D 绘制（支付宝小游戏没有 DOM），
  * 命中检测自己算，触摸由 env.bindTouch 统一喂进来。
  */
@@ -112,8 +112,6 @@ const FILTERS: Array<{ level: LogFilter; label: string }> = [
 export interface LogPanelViewOptions {
   /** 产物版本号，显示在标题栏 */
   version?: string;
-  buttonRadius?: number;
-  buttonPosition?: { x?: number; y?: number };
   /** 每帧绘制结束后回调，用于把离屏画布贴到屏幕 */
   onFrame?: () => void;
   /** 面板打开 / 收起回调，用于控制触摸穿透 */
@@ -375,7 +373,10 @@ export class LogPanelView {
     this.onFrame = options.onFrame;
     this.onOpenChange = options.onOpenChange;
     this.onSettingsChange = options.onSettingsChange;
-    this.versionLabel = options.version ? 'v' + options.version : '';
+    // 标题栏宽度有限，beta/alpha 标记压缩成 b1/a1，完整版本号在产物注释和 LogPanel.version 里
+    this.versionLabel = options.version
+      ? 'v' + options.version.replace(/-beta\.?/, 'b').replace(/-alpha\.?/, 'a')
+      : '';
 
     // 设置先落到模块级的绘制参数上，后面所有测量 / 绘制都按这套字号和行数走
     this.settings = { ...(options.settings || DEFAULT_SETTINGS) };
@@ -384,13 +385,13 @@ export class LogPanelView {
     showTime = this.settings.showTime;
     followTail = this.settings.followTail;
 
-    const radius = options.buttonRadius && options.buttonRadius > 0 ? options.buttonRadius : 22;
+    const radius = 22;
     const defaultX = size.width - radius - 12;
     const defaultY = Math.round(size.height * 0.42);
     this.button = {
       r: radius,
-      x: options.buttonPosition && typeof options.buttonPosition.x === 'number' ? options.buttonPosition.x : defaultX,
-      y: options.buttonPosition && typeof options.buttonPosition.y === 'number' ? options.buttonPosition.y : defaultY,
+      x: defaultX,
+      y: defaultY,
     };
 
     this.clampButton();
@@ -412,7 +413,7 @@ export class LogPanelView {
     this.invalidate();
   }
 
-  /** 外部（LogPanel.setMaxLogs 等 API）改了设置后同步进来，弹窗里的取值才不会过期 */
+  /** 设置被外部改动后同步进来，弹窗里的取值才不会过期 */
   syncSettings(next: PanelSettings): void {
     this.applySettings(next);
     this.invalidate();
@@ -845,7 +846,7 @@ export class LogPanelView {
 
     const my = getMyApi();
     if (!my || typeof my.prompt !== 'function') {
-      this.setDialogTip('当前环境不支持输入，请用 LogPanel.addIncludeKeywords() 配置');
+      this.setDialogTip('当前环境不支持输入，无法在此添加词');
       return;
     }
 
@@ -1329,7 +1330,15 @@ export class LogPanelView {
     // 版本号跟在计数后面，方便在真机上确认装的是哪个产物
     if (this.versionLabel) {
       const countWidth = ctx.measureText(countText).width;
-      ctx.fillText(this.versionLabel, layout.header.x + 12 + titleWidth + 8 + countWidth + 8, titleY + 1);
+      const vx = layout.header.x + 12 + titleWidth + 8 + countWidth + 8;
+      // 带构建标记时版本号会变长，窄屏上先按剩余宽度截断，别压到「设置」按钮
+      const room = layout.filterBtn.x - 6 - vx;
+      let label = this.versionLabel;
+      if (ctx.measureText(label).width > room) {
+        while (label.length > 1 && ctx.measureText(label + '…').width > room) label = label.slice(0, -1);
+        label += '…';
+      }
+      if (room > 8) ctx.fillText(label, vx, titleY + 1);
     }
 
     this.renderFlatButton(layout.filterBtn, '设置', '#9ecbff');
