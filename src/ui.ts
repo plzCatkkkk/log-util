@@ -34,8 +34,7 @@ let showTime = DEFAULT_SETTINGS.showTime;
 let followTail = DEFAULT_SETTINGS.followTail;
 
 /** 收起态实际可见行数：设成 0 表示不折叠 */
-function visibleLines(expanded: boolean): number {
-  if (expanded) return MAX_LINES_PER_ENTRY;
+function visibleLines(expanded: boolean): number {  if (expanded) return MAX_LINES_PER_ENTRY;
   return collapsedLines > 0 ? Math.min(collapsedLines, MAX_LINES_PER_ENTRY) : MAX_LINES_PER_ENTRY;
 }
 

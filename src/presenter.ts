@@ -14,6 +14,8 @@ const MAX_BOOT_RETRIES = 120;
 const BOOT_RETRY_INTERVAL = 100;
 /** 尺寸自检间隔：读几个属性做比较，开销可忽略 */
 const SIZE_CHECK_INTERVAL = 500;
+/** 顶层 Canvas 核对间隔：游戏新建更上层的 Canvas 后要把节点搬过去 */
+const PARENT_CHECK_INTERVAL = 2000;
 /**
  * 宽高比允许的偏差比例。
  * 超过说明「画布」和「逻辑屏幕」不是同一个比例，此时若还强行盖满会横向溢出、
@@ -53,6 +55,10 @@ class CocosPresenter implements Presenter {
   private sceneHandler: any = null;
   /** 场景里的 Canvas 组件，用它拿相机来换算整屏 UI 尺寸 */
   private canvasComp: any = null;
+  /** 每帧校正层级的回调（挂在 Director.EVENT_BEFORE_DRAW 上） */
+  private drawHandler: any = null;
+  /** 顶层 Canvas 核对定时器 */
+  private parentTimer: any = null;
 
   private size: ScreenSize;
   private canvas: any = null;
@@ -145,21 +151,20 @@ class CocosPresenter implements Presenter {
     const scene = cc.director && cc.director.getScene ? cc.director.getScene() : null;
     if (!scene) return;
 
-    const canvasComp = scene.getComponentInChildren ? scene.getComponentInChildren(cc.Canvas) : null;
+    const canvasComp = this.pickTopCanvas(scene);
     const parent = canvasComp && canvasComp.node ? canvasComp.node : scene;
     this.canvasComp = canvasComp;
 
     const node = new cc.Node('LogPanelOverlay');
     node.layer = parent.layer;
     parent.addChild(node);
-    if (typeof node.setSiblingIndex === 'function' && parent.children) {
-      node.setSiblingIndex(parent.children.length - 1);
-    }
 
     this.transform = node.addComponent(cc.UITransform);
     this.sprite = node.addComponent(cc.Sprite);
     if (cc.Sprite.SizeMode) this.sprite.sizeMode = cc.Sprite.SizeMode.CUSTOM;
     if (cc.Sprite.Type) this.sprite.type = cc.Sprite.Type.SIMPLE;
+    // 同层里还有按 priority 排序的渲染器，给个足够大的值保证最后绘制
+    if (typeof this.sprite.priority === 'number') this.sprite.priority = 1000000;
 
     this.texture = new cc.Texture2D();
 
@@ -172,8 +177,117 @@ class CocosPresenter implements Presenter {
     // 节点是新建的，UI 尺寸必须重新设一次
     this.uiWidth = 0;
     this.uiHeight = 0;
+    this.ensureOnTop();
     this.applySize();
     this.watchSize();
+    this.watchTop();
+    this.watchParent();
+  }
+
+  /**
+   * 选最上层的 Canvas。
+   *
+   * 场景里往往不止一个 Canvas（主场景、常驻 HUD、新手引导、弹窗层各一个），
+   * 挂在靠下那个里，无论怎么调兄弟顺序都会被上面那层的画面盖住。
+   * Cocos 的 Canvas 各带一台正交相机，相机 priority 越大越晚渲染、越在上面，
+   * 所以按 priority 取最大的；拿不到 priority 时退回遍历顺序里最后一个。
+   */
+  private pickTopCanvas(scene: any): any {
+    const cc = this.cc;
+    if (!scene || !cc.Canvas) return null;
+    let list: any[] = [];
+    try {
+      list = (scene.getComponentsInChildren && scene.getComponentsInChildren(cc.Canvas)) || [];
+    } catch (e) {
+      return null;
+    }
+    if (!list.length) return null;
+
+    let best: any = null;
+    let bestPriority = -Infinity;
+    for (let i = 0; i < list.length; i++) {
+      const comp = list[i];
+      if (!comp || comp.enabled === false) continue;
+      const parent = comp.node;
+      if (!parent || parent.isValid === false) continue;
+      const cam = comp.cameraComponent;
+      const priority = cam && typeof cam.priority === 'number' ? cam.priority : 0;
+      if (priority >= bestPriority) {
+        bestPriority = priority;
+        best = comp;
+      }
+    }
+    return best || list[list.length - 1];
+  }
+
+  /**
+   * 把节点顶到父节点的最后一个兄弟。
+   *
+   * Cocos 先画前面的兄弟，后画的盖在上面；但游戏每帧都可能往这个 Canvas 里
+   * addChild 新东西（HUD、飘字、弹窗），插到我们后面就把按钮盖住了，所以每帧校正。
+   */
+  private ensureOnTop(): void {
+    const node = this.node;
+    const parent = node && node.parent;
+    if (!node || !parent || node.isValid === false) return;
+
+    const siblings = parent.children;
+    if (siblings && siblings.length && siblings[siblings.length - 1] !== node) {
+      // 父节点带 Layout 时改兄弟顺序会被排版逻辑重排，反而把节点挪走，跳过
+      const layout = this.cc.Layout && typeof parent.getComponent === 'function'
+        ? parent.getComponent(this.cc.Layout)
+        : null;
+      if (!layout && typeof node.setSiblingIndex === 'function') {
+        node.setSiblingIndex(siblings.length - 1);
+      }
+    }
+  }
+
+  /** 每帧开始绘制前校正一次层级，游戏这一帧新建的兄弟节点也能被及时压下去 */
+  private watchTop(): void {
+    const cc = this.cc;
+    if (!cc.director || !cc.Director || this.drawHandler) return;
+    const event = cc.Director.EVENT_BEFORE_DRAW;
+    if (!event) return;
+    this.drawHandler = () => {
+      if (this.destroyed || !this.node || this.node.isValid === false) return;
+      this.ensureOnTop();
+    };
+    cc.director.on(event, this.drawHandler);
+  }
+
+  /**
+   * 定期核对是否还挂在最上层 Canvas 里。
+   *
+   * 游戏可能在我们之后才建更上层的 Canvas（加载层、活动层）。那时只调兄弟顺序
+   * 已经没用——得把整个节点搬过去并同步 layer，否则新 Canvas 的相机会看不见我们。
+   */
+  private watchParent(): void {
+    if (this.parentTimer !== null || this.destroyed) return;
+    const g: any = globalThis as any;
+    if (typeof g.setInterval !== 'function') return;
+    this.parentTimer = g.setInterval(() => this.ensureParentCurrent(), PARENT_CHECK_INTERVAL);
+    if (this.parentTimer && typeof this.parentTimer.unref === 'function') this.parentTimer.unref();
+  }
+
+  private ensureParentCurrent(): void {
+    const cc = this.cc;
+    const scene = cc && cc.director && cc.director.getScene ? cc.director.getScene() : null;
+    const node = this.node;
+    if (!scene || !node || node.isValid === false) return;
+
+    const top = this.pickTopCanvas(scene);
+    const target = top && top.node ? top.node : null;
+    if (!target || node.parent === target) return;
+
+    this.canvasComp = top;
+    if (typeof target.layer === 'number') node.layer = target.layer;
+    target.addChild(node);
+    // 换了父节点，父链缩放可能也变了，尺寸要重算
+    this.uiWidth = 0;
+    this.uiHeight = 0;
+    this.ensureOnTop();
+    this.applySize();
   }
 
   /**
@@ -504,9 +618,17 @@ class CocosPresenter implements Presenter {
       if (typeof g.clearInterval === 'function') g.clearInterval(this.sizeTimer);
       this.sizeTimer = null;
     }
+    if (this.parentTimer !== null) {
+      if (typeof g.clearInterval === 'function') g.clearInterval(this.parentTimer);
+      this.parentTimer = null;
+    }
     if (cc && cc.director && this.sceneHandler) {
       cc.director.off(cc.Director.EVENT_AFTER_SCENE_LAUNCH, this.sceneHandler);
     }
+    if (cc && cc.director && this.drawHandler) {
+      cc.director.off(cc.Director.EVENT_BEFORE_DRAW, this.drawHandler);
+    }
+    this.drawHandler = null;
     if (this.node && this.node.isValid !== false && typeof this.node.destroy === 'function') {
       this.node.destroy();
     }

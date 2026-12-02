@@ -193,7 +193,7 @@ function attachView(): void {
 
   logs.onChange(() => panelView.onStoreChange());
   net.onChange(() => panelView.onNetChange());
-  bindTouch(canvas, (x, y, phase) => panelView.handleTouch(x, y, phase));
+  bindTouch((x, y, phase) => panelView.handleTouch(x, y, phase));
   bindResize(() => {
     const next = getScreenSize(settings.maxPixelRatio);
     if (screen) screen.resize(canvas, next);

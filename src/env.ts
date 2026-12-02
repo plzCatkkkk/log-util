@@ -144,10 +144,11 @@ function pickPoint(event: any): { x: number; y: number } | null {
 
 /**
  * 绑定屏幕级触摸事件。
- * 优先用 my.onTouch*（小游戏），没有就退回 DOM 事件（浏览器 / WebView 容器）。
+ * 优先用 my.onTouch*（小游戏），没有就退回 DOM 事件（浏览器 / WebView 容器），
+ * 两者只会绑一套：同时绑会让同一次按下被分发两次。
  * 返回解绑函数。
  */
-export function bindTouch(canvas: any, listener: TouchListener): () => void {
+export function bindTouch(listener: TouchListener): () => void {
   const g: any = globalThis as any;
   const my = getMyApi();
   const cleanups: Array<() => void> = [];
@@ -194,9 +195,11 @@ export function bindTouch(canvas: any, listener: TouchListener): () => void {
   }
 
   const target = g.window && typeof g.window.addEventListener === 'function' ? g.window : null;
-  const isDomCanvas = canvas && typeof canvas.addEventListener === 'function';
 
-  if (target && (isDomCanvas || !hasMyTouch)) {
+  // 只绑一套：宿主有 my.onTouch* 就用它，没有才退回 DOM 事件。
+  // 两套一起绑会让同一次按下被分发两次——面板里"打开弹窗"和"点弹窗外关闭"
+  // 会被同一次点击先后触发，表现为弹窗一闪就没了。
+  if (target && !hasMyTouch) {
     const block = (event: any) => {
       // 面板吃掉了这一下，避免同一触摸继续驱动游戏
       if (event && typeof event.stopPropagation === 'function') event.stopPropagation();
